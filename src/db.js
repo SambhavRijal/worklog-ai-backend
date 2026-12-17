@@ -207,6 +207,20 @@ export const SCHEMA_SQL = `
     ALTER TABLE users ADD COLUMN IF NOT EXISTS post_channel_id TEXT;
 ${DAILY_STATS_SQL}
 ${JIRA_WATCH_SQL}
+    -- A user's Bitbucket link: Atlassian email + scoped API token (Basic auth; app
+    -- passwords no longer work). Read-only use. See bitbucket.js.
+    CREATE TABLE IF NOT EXISTS bitbucket_connections (
+      user_id      INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      email        TEXT NOT NULL,
+      api_token    TEXT NOT NULL,
+      workspace    TEXT NOT NULL,
+      repos        JSONB NOT NULL DEFAULT '[]'::jsonb,
+      bb_uuid      TEXT NOT NULL,
+      account_id   TEXT,
+      display_name TEXT,
+      created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+      updated_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
 `;
 
 export async function initSchema() {
@@ -283,7 +297,8 @@ export async function getUserBySession(sessionId) {
 // Returns what was removed, so the caller can report it honestly.
 export async function deleteUserData(userId) {
   const counts = {};
-  for (const t of ['jira_connections', 'sessions', 'log_items', 'daily_logs']) {
+  await ensureBitbucketTable().catch(() => {});
+  for (const t of ['jira_connections', 'bitbucket_connections', 'sessions', 'log_items', 'daily_logs']) {
     const sql = t === 'log_items'
       ? 'SELECT COUNT(*)::int AS n FROM log_items WHERE daily_log_id IN (SELECT id FROM daily_logs WHERE user_id = $1)'
       : `SELECT COUNT(*)::int AS n FROM ${t} WHERE user_id = $1`;
@@ -458,6 +473,51 @@ export async function setJiraIssueTypes(userId, names) {
 export async function setJiraStoryPointsField(userId, fieldId) {
   await query('UPDATE jira_connections SET story_points_field = $2, updated_at = now() WHERE user_id = $1',
     [userId, fieldId]);
+}
+
+// --- Bitbucket connection ---
+// Schema changes are applied by hand, so create the table on first use rather than
+// 500ing on a deploy that skipped init-db.
+let bitbucketTable;
+function ensureBitbucketTable() {
+  bitbucketTable ||= query(`CREATE TABLE IF NOT EXISTS bitbucket_connections (
+      user_id      INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      email        TEXT NOT NULL,
+      api_token    TEXT NOT NULL,
+      workspace    TEXT NOT NULL,
+      repos        JSONB NOT NULL DEFAULT '[]'::jsonb,
+      bb_uuid      TEXT NOT NULL,
+      account_id   TEXT,
+      display_name TEXT,
+      created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+      updated_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+    );`).catch((e) => { bitbucketTable = null; throw e; });
+  return bitbucketTable;
+}
+
+export async function saveBitbucketConnection(userId, c) {
+  await ensureBitbucketTable();
+  return one(
+    `INSERT INTO bitbucket_connections
+       (user_id, email, api_token, workspace, repos, bb_uuid, account_id, display_name)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+     ON CONFLICT (user_id) DO UPDATE SET
+       email = EXCLUDED.email, api_token = EXCLUDED.api_token, workspace = EXCLUDED.workspace,
+       repos = EXCLUDED.repos, bb_uuid = EXCLUDED.bb_uuid, account_id = EXCLUDED.account_id,
+       display_name = EXCLUDED.display_name, updated_at = now()
+     RETURNING *`,
+    [userId, c.email, c.token, c.workspace, JSON.stringify(c.repos || []), c.uuid, c.accountId || null, c.displayName || null]
+  );
+}
+
+export async function getBitbucketConnection(userId) {
+  await ensureBitbucketTable();
+  return one('SELECT * FROM bitbucket_connections WHERE user_id = $1', [userId]);
+}
+
+export async function deleteBitbucketConnection(userId) {
+  await ensureBitbucketTable();
+  await query('DELETE FROM bitbucket_connections WHERE user_id = $1', [userId]);
 }
 
 // --- Jira OAuth handshake state ---

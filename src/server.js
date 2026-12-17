@@ -40,7 +40,8 @@ import {
   setJiraStoryPointsField, setJiraIssueTypes, getTaskWeight, setTaskWeight, getPrefs, setPrefs, saveDailyStats, createJiraAuthState, getJiraAuthState,
   finishJiraAuthState, takeJiraAuthResult, deleteUserData,
   getJiraWatch, saveJiraWatch, deleteJiraWatch, markJiraChanged,
-  savePushSub, deletePushSub, pushSubsFor, REMIND_EVERY, getPostChannel, setPostChannel, rememberPostChannelId, normChannel } from './db.js';
+  savePushSub, deletePushSub, pushSubsFor, REMIND_EVERY, getPostChannel, setPostChannel, rememberPostChannelId, normChannel,
+  saveBitbucketConnection, getBitbucketConnection, deleteBitbucketConnection } from './db.js';
 import {
   makeClient, exchangeCode, whoAmI, findMorningPost, findLastPost,
   findTodayThreadAnchor, findMyReplyInThread, postMessage, todayISO,
@@ -54,6 +55,9 @@ import {
   buildJql, statusesFor, countFor, sampleMine, runJql,
   registerMyWebhook, refreshMyWebhook, deleteMyWebhook, affectedAccounts,
 } from './jira.js';
+import {
+  verifyBitbucket, myPRs, prsForTicket, prDiffstat, prDiff, prActivity, myCommits, DEFAULT_REPOS,
+} from './bitbucket.js';
 import { clockFromRequest } from './clock.js';
 
 const app = express();
@@ -147,6 +151,7 @@ app.get('/privacy', (_req, res) => {
   <ul>
     <li><b>Slack access token</b> issued to you when you sign in, plus your Slack user id and display name.</li>
     <li><b>Jira access and refresh tokens</b> if you choose to connect Jira, plus your Atlassian account id, display name, and which Jira site you connected.</li>
+    <li><b>A Bitbucket API token</b> if you choose to connect Bitbucket, with your Atlassian email, Bitbucket account id, display name, workspace and the repos you picked. It is used only to read your pull requests and commits.</li>
     <li><b>Your daily log</b>: the items in your start-work and finish-work posts, their status, an optional 1–5 mood rating, and optional achievements text.</li>
     <li><b>References to your Slack messages</b>: channel id, thread and message timestamps — not a copy of your conversations.</li>
   </ul>
@@ -167,6 +172,7 @@ app.get('/privacy', (_req, res) => {
   <h2>Retention and removal</h2>
   <ul>
     <li><b>Disconnecting Jira</b> in the extension's settings deletes your Jira tokens immediately.</li>
+    <li><b>Disconnecting Bitbucket</b> deletes your Bitbucket token immediately.</li>
     <li><b>Delete my data</b>, in the extension's settings, erases everything listed above
         — tokens, sessions and your whole daily-log history — and revokes the Slack token.
         This is immediate and cannot be undone.</li>
@@ -1018,6 +1024,125 @@ app.get('/jira/probe', async (req, res) => {
     console.error(e);
     res.status(500).json({ error: e.message });
   }
+});
+
+// ───────── Bitbucket (read-only) ─────────
+// The extension sends email + API token once; they stay here, like the Jira tokens.
+
+async function bbUser(req, res) {
+  const auth = await requireAuth(req, res);
+  if (!auth) return null;
+  return auth.user || (async () => { const me = await whoAmI(auth.client); return upsertUser(me.userId, me.user); })();
+}
+
+function bbFail(res, e) {
+  const status = e?.status;
+  if (status === 401) return res.status(409).json({ error: e.message, reconnect: true });  // 401 means "WorkLog session" to the extension
+  if (status && status >= 400 && status < 500) return res.status(status === 403 ? 403 : 400).json({ error: e.message });
+  console.error(e);
+  return res.status(502).json({ error: e?.message || 'Bitbucket request failed' });
+}
+
+// The connection for this request, or a 409 saying to connect. Also checks a ?repo=
+// against the connected list, so nothing else in the workspace can be reached.
+async function bbConn(req, res, { needRepo = false, needId = false } = {}) {
+  const user = await bbUser(req, res);
+  if (!user) return null;
+  const conn = await getBitbucketConnection(user.id);
+  if (!conn) { res.status(409).json({ error: 'Bitbucket isn’t connected. Settings › Account › Bitbucket.', connect: true }); return null; }
+  if (needRepo && !(conn.repos || []).includes(String(req.query.repo || ''))) {
+    res.status(400).json({ error: `repo must be one of: ${(conn.repos || []).join(', ')}` }); return null;
+  }
+  if (needId && !/^\d+$/.test(String(req.query.id || ''))) { res.status(400).json({ error: 'id must be a PR number' }); return null; }
+  return conn;
+}
+
+app.get('/bitbucket/status', async (req, res) => {
+  try {
+    const user = await bbUser(req, res);
+    if (!user) return;
+    const c = await getBitbucketConnection(user.id);
+    res.json(c
+      ? { connected: true, email: c.email, workspace: c.workspace, repos: c.repos, displayName: c.display_name, connectedAt: c.updated_at }
+      : { connected: false, defaultRepos: DEFAULT_REPOS });
+  } catch (e) { bbFail(res, e); }
+});
+
+app.post('/bitbucket/connect', async (req, res) => {
+  try {
+    const user = await bbUser(req, res);
+    if (!user) return;
+    const v = await verifyBitbucket(req.body || {});
+    await saveBitbucketConnection(user.id, v);
+    res.json({ ok: true, workspace: v.workspace, repos: v.repos, skipped: v.skipped, displayName: v.displayName });
+  } catch (e) {
+    // A bad token on connect is the person's input, not a lost session.
+    if (e?.status === 401) return res.status(400).json({ error: e.message });
+    bbFail(res, e);
+  }
+});
+
+app.post('/bitbucket/disconnect', async (req, res) => {
+  try {
+    const user = await bbUser(req, res);
+    if (!user) return;
+    await deleteBitbucketConnection(user.id);
+    res.json({ ok: true });
+  } catch (e) { bbFail(res, e); }
+});
+
+// { mine, toPush, waiting } — Today dashboard (F3).
+app.get('/bitbucket/prs', async (req, res) => {
+  try {
+    const conn = await bbConn(req, res);
+    if (!conn) return;
+    res.json(await myPRs(conn));
+  } catch (e) { bbFail(res, e); }
+});
+
+// PRs for one ticket (F2 finds the PR to size from the ticket key).
+app.get('/bitbucket/ticket-prs', async (req, res) => {
+  try {
+    const conn = await bbConn(req, res);
+    if (!conn) return;
+    const key = String(req.query.key || '');
+    if (!/^[A-Z][A-Z0-9]+-\d+$/.test(key)) return res.status(400).json({ error: 'key must look like JBV1-1234' });
+    res.json({ prs: await prsForTicket(conn, key) });
+  } catch (e) { bbFail(res, e); }
+});
+
+app.get('/bitbucket/diffstat', async (req, res) => {
+  try {
+    const conn = await bbConn(req, res, { needRepo: true, needId: true });
+    if (!conn) return;
+    res.json(await prDiffstat(conn, req.query.repo, req.query.id));
+  } catch (e) { bbFail(res, e); }
+});
+
+app.get('/bitbucket/diff', async (req, res) => {
+  try {
+    const conn = await bbConn(req, res, { needRepo: true, needId: true });
+    if (!conn) return;
+    res.type('text/plain').send(await prDiff(conn, req.query.repo, req.query.id));
+  } catch (e) { bbFail(res, e); }
+});
+
+app.get('/bitbucket/activity', async (req, res) => {
+  try {
+    const conn = await bbConn(req, res, { needRepo: true, needId: true });
+    if (!conn) return;
+    res.json({ activity: await prActivity(conn, req.query.repo, req.query.id) });
+  } catch (e) { bbFail(res, e); }
+});
+
+// ?repo=&since=ISO  — commit hygiene (F7) and "tickets needing 3+ commits".
+app.get('/bitbucket/commits', async (req, res) => {
+  try {
+    const conn = await bbConn(req, res, { needRepo: true });
+    if (!conn) return;
+    const since = req.query.since && !Number.isNaN(Date.parse(req.query.since)) ? req.query.since : undefined;
+    res.json({ commits: await myCommits(conn, req.query.repo, { since, branch: req.query.branch || undefined }) });
+  } catch (e) { bbFail(res, e); }
 });
 
 // Delete everything this backend holds for the caller. Irreversible by design — the

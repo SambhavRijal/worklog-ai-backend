@@ -156,3 +156,26 @@ Sites without Jira Software have no Sprint field, so `openSprints()` is a JQL *e
 rather than an empty result. The query retries without the sprint clause in that case.
 
 Read-only by design — the granted scopes cannot write to Jira.
+
+## Bitbucket (read-only)
+
+People link Bitbucket from the extension's Settings with their Atlassian email and a
+scoped API token (`read:user`, `read:workspace`, `read:repository` and
+`read:pullrequest`, all `:bitbucket`). `POST /bitbucket/connect` checks the token and
+saves it in `bitbucket_connections`. The table is made on first use, so no `init-db`
+is needed. No env vars are needed either.
+
+| Route | Returns |
+|---|---|
+| `GET /bitbucket/status` | `{ connected, workspace, repos, displayName }` |
+| `POST /bitbucket/connect` / `disconnect` | store / delete the token |
+| `GET /bitbucket/prs` | `{ mine, toPush, waiting }` |
+| `GET /bitbucket/ticket-prs?key=JBV1-1` | PRs whose branch or title has the key |
+| `GET /bitbucket/diffstat?repo=&id=` | `{ files, lines, added, removed, tooBig, list }` |
+| `GET /bitbucket/diff?repo=&id=` | raw diff (text) |
+| `GET /bitbucket/activity?repo=&id=` | comments, approvals, updates |
+| `GET /bitbucket/commits?repo=&since=` | your commits, with author email |
+
+`repo` must be one of the person's connected repos. When Bitbucket rejects a stored
+token, the response is a `409 { reconnect: true }`, because a `401` would tell the
+extension its WorkLog session is gone.
