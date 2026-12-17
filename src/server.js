@@ -59,6 +59,7 @@ import {
   verifyBitbucket, myPRs, prsForTicket, prDiffstat, prDiff, prActivity, myCommits, DEFAULT_REPOS,
 } from './bitbucket.js';
 import { clockFromRequest } from './clock.js';
+import { registerGrowthRoutes } from './growth.js';
 
 const app = express();
 app.use(cors());              // dev-friendly; tighten origins for production
@@ -1456,6 +1457,11 @@ app.post('/day/post', async (req, res) => {
     console.error(e);
     res.status(500).json({ error: e.message });
   }
+});
+
+// Growth OS dashboard (extension): see growth.js.
+registerGrowthRoutes(app, {
+  requireAuth, whoAmI, upsertUser, getJiraConnection, updateJiraTokens, getBitbucketConnection, clockFromRequest,
 });
 
 // Anything unmatched should say so, not hang.

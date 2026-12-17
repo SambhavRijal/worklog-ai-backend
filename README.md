@@ -179,3 +179,13 @@ is needed. No env vars are needed either.
 `repo` must be one of the person's connected repos. When Bitbucket rejects a stored
 token, the response is a `409 { reconnect: true }`, because a `401` would tell the
 extension its WorkLog session is gone.
+
+## Growth OS routes
+
+`src/growth.js` serves the extension's Growth OS dashboard. The route list is at the
+top of that file. The read routes need only the existing scopes. The Jira write
+routes (`/growth/jira/start`, `/review` and `/comment`) need `JIRA_WRITE=true` plus
+`write:jira-work` on the Atlassian app (see `.env.example`). Each step reports
+success or failure on its own, so one refused write doesn't hide the others.
+`/growth/slack/send` posts as the signed-in user. It only runs after the person
+clicks Send on a draft.

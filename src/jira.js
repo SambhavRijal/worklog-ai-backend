@@ -13,7 +13,11 @@ const API_BASE = 'https://api.atlassian.com';
 // read:jira-user  — resolve the current user
 // offline_access  — issue a refresh token (without it the link dies after an hour)
 // manage:jira-webhook: Pip's live ticket count (a webhook on the person's own tickets).
-export const JIRA_SCOPES = 'read:jira-work read:jira-user manage:jira-webhook offline_access';
+// write:jira-work (Growth OS gates: subtasks, comments, estimate, transitions) only
+// when JIRA_WRITE=true. The scope must ALSO be added to the app in the Atlassian
+// developer console first, or every Jira connect fails with an invalid-scope error.
+export const JIRA_SCOPES = 'read:jira-work read:jira-user manage:jira-webhook offline_access'
+  + (process.env.JIRA_WRITE === 'true' ? ' write:jira-work' : '');
 
 export function jiraConfigured() {
   return !!(process.env.JIRA_CLIENT_ID && process.env.JIRA_CLIENT_SECRET);
